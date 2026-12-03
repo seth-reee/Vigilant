@@ -14,6 +14,7 @@
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -22,6 +23,7 @@
 #include <QMainWindow>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPalette>
 #include <QProcess>
 #include <QPushButton>
@@ -37,6 +39,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -355,59 +358,286 @@ QString sourcePath(const Entry &entry, QString *error) {
     return path;
 }
 
-QByteArray themeData() {
-    QFile file(qEnvironmentVariable("XDG_STATE_HOME", QDir::homePath() + "/.local/state") +
-               "/omarchy/current/theme/colors.toml");
+QString themeFilePath() {
+    const QString overrideDir = qEnvironmentVariable("VIGILANT_THEME_DIR");
+    if (!overrideDir.isEmpty()) {
+        const QString direct = overrideDir + "/colors.toml";
+        if (QFileInfo::exists(direct)) return direct;
+        const QString nested = overrideDir + "/theme/colors.toml";
+        if (QFileInfo::exists(nested)) return nested;
+        return direct;
+    }
+    return qEnvironmentVariable("XDG_STATE_HOME", QDir::homePath() + "/.local/state") +
+           "/omarchy/current/theme/colors.toml";
+}
+
+QByteArray themeData(QString *resolvedPath = nullptr) {
+    const QString path = themeFilePath();
+    if (resolvedPath) *resolvedPath = path;
+    QFile file(path);
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
 }
 
 QMap<QString, QColor> themeColors(const QByteArray &data) {
     QMap<QString, QColor> colors;
-    static const QRegularExpression line("^\\s*([a-z_]+)\\s*=\\s*\"(#[0-9A-Fa-f]{6})\"");
-    for (const QString &text : QString::fromUtf8(data).split('\n')) {
-        auto match = line.match(text);
-        if (match.hasMatch()) colors.insert(match.captured(1), QColor(match.captured(2)));
+    static const QRegularExpression line(
+        R"re(^\s*([A-Za-z0-9_]+)\s*=\s*(?:"(#[0-9A-Fa-f]{6})"|'(#[0-9A-Fa-f]{6})'|(#[0-9A-Fa-f]{6}))\s*(?:#.*)?$)re");
+    for (const QString &raw : QString::fromUtf8(data).split('\n')) {
+        const QString text = raw.trimmed();
+        if (text.isEmpty() || text.startsWith('#')) continue;
+        const auto match = line.match(text);
+        if (!match.hasMatch()) continue;
+        QString hex = match.captured(2);
+        if (hex.isEmpty()) hex = match.captured(3);
+        if (hex.isEmpty()) hex = match.captured(4);
+        const QColor color(hex);
+        if (color.isValid()) colors.insert(match.captured(1), color);
     }
     return colors;
 }
 
+double linearizeChannel(double c) {
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+double relativeLuminance(const QColor &color) {
+    return 0.2126 * linearizeChannel(color.redF()) +
+           0.7152 * linearizeChannel(color.greenF()) +
+           0.0722 * linearizeChannel(color.blueF());
+}
+
+double contrastRatio(const QColor &a, const QColor &b) {
+    const double la = relativeLuminance(a);
+    const double lb = relativeLuminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+QColor blendColors(const QColor &a, const QColor &b, double ratio) {
+    const double t = std::clamp(ratio, 0.0, 1.0);
+    return QColor::fromRgbF(
+        a.redF() * (1.0 - t) + b.redF() * t,
+        a.greenF() * (1.0 - t) + b.greenF() * t,
+        a.blueF() * (1.0 - t) + b.blueF() * t);
+}
+
+QColor pickMutedText(const QMap<QString, QColor> &colors, const QColor &surface, const QColor &fg) {
+    constexpr double kMinContrast = 2.5;
+    for (const char *key : {"dark_foreground", "muted"}) {
+        const auto it = colors.constFind(QLatin1String(key));
+        if (it != colors.constEnd() &&
+            contrastRatio(*it, surface) >= kMinContrast &&
+            contrastRatio(*it, fg) >= 1.2) {
+            return *it;
+        }
+    }
+    for (int pct = 50; pct <= 75; pct += 5) {
+        const QColor candidate = blendColors(surface, fg, pct / 100.0);
+        if (contrastRatio(candidate, surface) >= kMinContrast) return candidate;
+    }
+    return blendColors(surface, fg, 0.65);
+}
+
+struct ResolvedTheme {
+    bool isLight = false;
+    QColor bg;
+    QColor panel;
+    QColor surface;
+    QColor altBase;
+    QColor button;
+    QColor fg;
+    QColor accent;
+    QColor border;
+    QColor selection;
+    QColor selectionFg;
+    QColor disabled;
+    QColor placeholder;
+};
+
+ResolvedTheme resolveTheme(const QByteArray &data) {
+    const auto colors = themeColors(data);
+    ResolvedTheme t;
+    t.bg = colors.value("background", QColor("#121212"));
+    t.isLight = t.bg.lightnessF() >= 0.5;
+    t.fg = colors.contains("foreground")
+               ? colors.value("foreground")
+               : (t.isLight ? QColor("#000000") : QColor("#bebebe"));
+    t.accent = colors.contains("accent")
+                   ? colors.value("accent")
+                   : (t.isLight ? QColor("#0a246a") : QColor("#e68e0d"));
+    t.panel = colors.contains("dark_background")
+                  ? colors.value("dark_background")
+                  : (t.isLight ? blendColors(t.bg, t.fg, 0.06) : t.bg.darker(130));
+    t.surface = colors.contains("lighter_background")
+                    ? colors.value("lighter_background")
+                    : blendColors(t.bg, t.fg, 0.08);
+    t.altBase = blendColors(t.bg, t.fg, 0.04);
+    t.button = t.isLight ? t.panel : t.surface;
+
+    if (colors.contains("muted") && contrastRatio(colors.value("muted"), t.panel) >= 1.4) {
+        t.border = colors.value("muted");
+    } else if (colors.contains("lighter_background") && contrastRatio(t.surface, t.panel) >= 1.4) {
+        t.border = t.surface;
+    } else {
+        t.border = blendColors(t.panel, t.fg, 0.30);
+        if (contrastRatio(t.border, t.panel) < 1.4)
+            t.border = blendColors(t.panel, t.fg, 0.45);
+    }
+
+    if (colors.contains("selection_background")) t.selection = colors.value("selection_background");
+    else if (colors.contains("selection")) t.selection = colors.value("selection");
+    else t.selection = t.accent;
+    if (contrastRatio(t.selection, t.bg) < 1.35) {
+        for (int step = 1; step <= 10; ++step) {
+            const QColor candidate = blendColors(t.selection, t.fg, step * 0.05);
+            if (contrastRatio(candidate, t.bg) >= 1.35) {
+                t.selection = candidate;
+                break;
+            }
+        }
+        if (contrastRatio(t.selection, t.bg) < 1.35)
+            t.selection = blendColors(t.bg, t.fg, 0.30);
+    }
+
+    if (colors.contains("selection_foreground") &&
+        contrastRatio(colors.value("selection_foreground"), t.selection) >= 4.5) {
+        t.selectionFg = colors.value("selection_foreground");
+    } else {
+        const QColor candidates[] = {t.fg, t.bg, QColor("#ffffff"), QColor("#000000")};
+        t.selectionFg = candidates[0];
+        double best = contrastRatio(candidates[0], t.selection);
+        for (int i = 1; i < 4; ++i) {
+            const double ratio = contrastRatio(candidates[i], t.selection);
+            if (ratio > best) {
+                best = ratio;
+                t.selectionFg = candidates[i];
+            }
+        }
+    }
+
+    t.disabled = pickMutedText(colors, t.panel, t.fg);
+    t.placeholder = pickMutedText(colors, t.bg, t.fg);
+    return t;
+}
+
+QPalette buildThemePalette(const ResolvedTheme &t) {
+    QPalette palette(t.button, t.panel);
+    const QColor light = t.isLight ? t.bg : t.surface.lighter(130);
+    palette.setColor(QPalette::Window, t.panel);
+    palette.setColor(QPalette::WindowText, t.fg);
+    palette.setColor(QPalette::Base, t.bg);
+    palette.setColor(QPalette::AlternateBase, t.altBase);
+    palette.setColor(QPalette::ToolTipBase, t.bg);
+    palette.setColor(QPalette::ToolTipText, t.fg);
+    palette.setColor(QPalette::PlaceholderText, t.placeholder);
+    palette.setColor(QPalette::Text, t.fg);
+    palette.setColor(QPalette::Button, t.button);
+    palette.setColor(QPalette::ButtonText, t.fg);
+    palette.setColor(QPalette::BrightText, t.selectionFg);
+    palette.setColor(QPalette::Highlight, t.selection);
+    palette.setColor(QPalette::HighlightedText, t.selectionFg);
+    palette.setColor(QPalette::Link, t.accent);
+    palette.setColor(QPalette::LinkVisited, t.accent);
+    palette.setColor(QPalette::Light, light);
+    palette.setColor(QPalette::Midlight, blendColors(t.button, light, 0.5));
+    palette.setColor(QPalette::Mid, t.border);
+    palette.setColor(QPalette::Dark, t.isLight ? t.border : t.panel.darker(140));
+    palette.setColor(QPalette::Shadow, t.isLight ? t.fg : QColor("#000000"));
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, t.disabled);
+    palette.setColor(QPalette::Disabled, QPalette::Text, t.disabled);
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, t.disabled);
+    return palette;
+}
+
+QString buildThemeStyleSheet(const ResolvedTheme &t) {
+    return QString(
+               "QWidget { font-size: 13px; } "
+               "QPushButton, QLineEdit, QComboBox { padding: 7px 10px; border: 1px solid %1; border-radius: 6px; } "
+               "QPushButton { background: %4; } "
+               "QLineEdit, QComboBox { background: %8; } "
+               "QPushButton:hover { border-color: %2; } "
+               "QPushButton:disabled { color: %3; } "
+               "QTableWidget { border: 1px solid %1; border-radius: 6px; gridline-color: %1; } "
+               "QHeaderView::section { background: %4; color: %7; padding: 8px; border: none; border-bottom: 1px solid %1; } "
+               "QTableWidget::item { padding: 5px; } "
+               "QTableWidget::item:selected { background: %5; color: %6; } "
+               "QMenu::item:selected { background: %5; color: %6; } "
+               "QToolTip { background: %8; color: %7; border: 1px solid %1; padding: 4px 6px; }")
+        .arg(t.border.name(), t.accent.name(), t.disabled.name(), t.button.name(),
+             t.selection.name(), t.selectionFg.name(), t.fg.name(), t.bg.name());
+}
+
+QPixmap themedVigilantIcon(const QColor &fg, int size, qreal dpr = 1.0) {
+    const qreal scale = std::max<qreal>(1.0, dpr);
+    const int px = std::max(1, qRound(size * scale));
+    QImage source(":/vigilant.png");
+    if (source.isNull()) return {};
+    source = source.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                   .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    QImage tinted(source.size(), QImage::Format_ARGB32_Premultiplied);
+    tinted.fill(Qt::transparent);
+    QPainter painter(&tinted);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.drawImage(0, 0, source);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(tinted.rect(), fg);
+    painter.end();
+    tinted.setDevicePixelRatio(scale);
+    return QPixmap::fromImage(tinted);
+}
+
+QIcon themedVigilantAppIcon(const QColor &fg) {
+    QIcon icon;
+    for (int s : {32, 64, 128}) {
+        const QPixmap pm = themedVigilantIcon(fg, s, 1.0);
+        if (!pm.isNull()) icon.addPixmap(pm);
+    }
+    return icon.isNull() ? QIcon(":/vigilant.png") : icon;
+}
+
 void applyTheme(QApplication &app) {
+    static QString lastPath;
     static QByteArray lastData;
     static bool applied = false;
-    const QByteArray data = themeData();
-    if (applied && data == lastData) return;
+    QString path;
+    const QByteArray data = themeData(&path);
+    if (applied && path == lastPath && data == lastData) return;
+    lastPath = path;
     lastData = data;
     applied = true;
-    const auto colors = themeColors(data);
-    auto pick = [&](const QString &key, const char *fallback) { return colors.value(key, QColor(fallback)); };
-    const QColor bg = pick("background", "#121212");
-    const QColor panel = pick("lighter_background", "#1e1e1e");
-    const QColor fg = pick("foreground", "#bebebe");
-    const QColor accent = pick("accent", "#e68e0d");
-    const QColor selection = pick("selection", "#333333");
-    QPalette palette;
-    palette.setColor(QPalette::Window, bg);
-    palette.setColor(QPalette::Base, panel);
-    palette.setColor(QPalette::AlternateBase, bg);
-    palette.setColor(QPalette::Button, panel);
-    palette.setColor(QPalette::WindowText, fg);
-    palette.setColor(QPalette::Text, fg);
-    palette.setColor(QPalette::ButtonText, fg);
-    palette.setColor(QPalette::Highlight, selection);
-    palette.setColor(QPalette::HighlightedText, fg);
-    palette.setColor(QPalette::PlaceholderText, pick("light_foreground", "#8a8a8d"));
-    palette.setColor(QPalette::Link, accent);
-    palette.setColor(QPalette::LinkVisited, accent);
-    app.setPalette(palette);
-    app.setStyleSheet(QString("QWidget { font-size: 13px; } "
-                              "QPushButton, QLineEdit, QComboBox { padding: 7px 10px; border: 1px solid %1; border-radius: 6px; } "
-                              "QPushButton:hover { border-color: %2; } QPushButton:disabled { color: %3; } "
-                              "QTableWidget { border: 1px solid %1; border-radius: 6px; gridline-color: %1; } "
-                              "QHeaderView::section { background: %4; padding: 8px; border: none; border-bottom: 1px solid %1; } "
-                              "QTableWidget::item { padding: 5px; } QTableWidget::item:selected { background: %5; }")
-                          .arg(pick("muted", "#333333").name(), accent.name(),
-                               pick("dark_foreground", "#555555").name(), panel.name(), selection.name()));
+    const ResolvedTheme theme = resolveTheme(data);
+    app.setPalette(buildThemePalette(theme));
+    app.setStyleSheet(buildThemeStyleSheet(theme));
+    const QIcon appIcon = themedVigilantAppIcon(theme.fg);
+    app.setWindowIcon(appIcon);
+    for (QWidget *widget : app.topLevelWidgets()) {
+        if (widget && widget->isWindow()) widget->setWindowIcon(appIcon);
+    }
 }
+
+class ThemedIconLabel : public QLabel {
+public:
+    explicit ThemedIconLabel(int size, const QString &name = {}) : size_(size) {
+        if (!name.isEmpty()) setObjectName(name);
+        updateIcon();
+    }
+
+protected:
+    void changeEvent(QEvent *event) override {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange ||
+            event->type() == QEvent::ApplicationPaletteChange ||
+            event->type() == QEvent::DevicePixelRatioChange) {
+            updateIcon();
+        }
+    }
+
+private:
+    void updateIcon() {
+        setPixmap(themedVigilantIcon(palette().color(QPalette::WindowText), size_, devicePixelRatioF()));
+    }
+
+    int size_;
+};
 
 class ThemeLinkLabel : public QLabel {
 public:
@@ -436,6 +666,7 @@ class MainWindow : public QMainWindow {
 public:
     MainWindow() {
         setWindowTitle("Vigilant");
+        setWindowIcon(qApp->windowIcon());
         resize(1040, 650);
         auto *central = new QWidget;
         auto *layout = new QVBoxLayout(central);
@@ -449,8 +680,7 @@ public:
         title->setFont(titleFont);
         auto *titleRow = new QHBoxLayout;
         auto *about = new QPushButton("About");
-        auto *titleIcon = new QLabel;
-        titleIcon->setPixmap(QPixmap(":/vigilant.png").scaled(42, 42, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        auto *titleIcon = new ThemedIconLabel(42, "vigilantTitleIcon");
         titleRow->addWidget(titleIcon);
         titleRow->addWidget(title);
         titleRow->addStretch();
@@ -534,8 +764,7 @@ private:
         layout->setContentsMargins(20, 20, 20, 20);
         layout->setSpacing(10);
 
-        auto *aboutIcon = new QLabel;
-        aboutIcon->setPixmap(QPixmap(":/vigilant.png").scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        auto *aboutIcon = new ThemedIconLabel(72, "vigilantAboutIcon");
         layout->addWidget(aboutIcon);
         auto *heading = new QLabel("Vigilant " + qApp->applicationVersion());
         QFont font = heading->font();
